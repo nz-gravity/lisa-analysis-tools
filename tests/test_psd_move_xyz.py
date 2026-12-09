@@ -146,6 +146,67 @@ class SampledXYZTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "shape|Expected"):
             self.backend("walker", [0])
 
+    def test_nonhermitian_additive_component_rejects_the_trial(self):
+        extra = np.zeros_like(xyz(self.settings, [0.1]))
+        extra[0, 1] = 1e-41j  # Cholesky alone would ignore this upper triangle.
+        self.backend.extra_components.append(SimpleNamespace(covariance=lambda settings: extra))
+        packed = self.acs.linear_psd_arr[0].copy()
+        scores = self.move.compute_psd_rows(np.arange(4), self.rows[:, None], None, None)
+        np.testing.assert_array_equal(scores, np.full(4, -np.inf))
+        np.testing.assert_array_equal(self.acs.linear_psd_arr[0], packed)
+        with self.assertRaisesRegex(InvalidXYZCovariance, "Hermitian"):
+            self.backend.matrix_from_params("cached", None, fixed_covariances={"psd": xyz(self.settings, [0.1])})
+
+    def test_precision_and_logdet_survive_conditioning_and_scale(self):
+        # Row zero is positive definite but its cofactor expansion loses the
+        # determinant's sign. The other determinants underflow or overflow.
+        scales = [1e-40, 1e-180, 1e180]
+        covariances = []
+        for w, scale in enumerate(scales):
+            correlation = np.full((3, 3), 1 - 1e-9 if w == 0 else 0.2)
+            np.fill_diagonal(correlation, 1)
+            covariances.append(scale * correlation)
+            self.acs[w].data_res_arr.arr[:] = np.sqrt(scale) * np.array([[1], [-1], [0]])
+
+        def covariance(settings, params):
+            return np.repeat(covariances[int(params[0])][:, :, None], settings.N_active, axis=2)
+
+        self.backend.xyz_covariance_fn = covariance
+        rows = np.array([[0], [1], [2], [0]])
+        scores = self.move.compute_psd_rows(np.arange(4), rows, None, None)
+        self.move._publish_noise_rows({"psd": rows[None, :, None, :]})
+        published = self.acs.likelihood()
+        for w, cov in enumerate(covariances):
+            matrix = self.acs[w].sens_mat
+            residual = self.acs[w].data_res_arr.arr
+            logdet = np.linalg.slogdet(cov)[1]
+            expected = (
+                -2 * self.settings.df * np.vdot(residual, np.linalg.solve(cov, residual)).real
+                - self.settings.N_active * logdet
+            )
+            tolerance = 5e-7 if w == 0 else 1e-12
+            np.testing.assert_allclose([scores[w], published[w]], expected, rtol=tolerance)
+            np.testing.assert_allclose(matrix.invC[:, :, 0], np.linalg.inv(cov), rtol=tolerance)
+            np.testing.assert_allclose(matrix.logdetC, logdet, rtol=tolerance)
+
+    def test_quadratic_form_along_a_nearly_coherent_complex_mode(self):
+        u = np.exp(1j * np.array([0, 0.3, 0.7]))
+        eps = 1e-11
+        cov = 1e-40 * ((1 - eps) * np.outer(u, u.conj()) + eps * np.eye(3))
+        self.backend.xyz_covariance_fn = lambda s, p: np.repeat(cov[:, :, None], s.N_active, axis=2)
+        for ac in self.acs.flatten():
+            ac.data_res_arr.arr[:] = 1e-17 * u[:, None]
+        rows = self.rows[:, None]
+        scores = self.move.compute_psd_rows(np.arange(4), rows, None, None)
+        self.move._publish_noise_rows({"psd": rows[None, :, None, :]})
+        # u is an eigenvector with eigenvalue 1e-40*(3-2 eps).
+        n = self.settings.N_active
+        source = -2 * self.settings.df * n * 1e6 * 3 / (3 - 2 * eps)
+        np.testing.assert_allclose(self.acs.likelihood(source_only=True), source, rtol=1e-13)
+        expected = source - n * np.linalg.slogdet(cov)[1]
+        np.testing.assert_allclose(scores, expected, rtol=0, atol=1e-3)
+        np.testing.assert_allclose(self.acs.likelihood(), scores, rtol=0, atol=1e-9)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -228,9 +228,18 @@ def inner_product(
             if i != nchannels:
                 raise ValueError("Number of channels in PSD not equal to number of channels in signal.")
 
+    func = (lambda x: x) if complex else xp.real
+    out = 0.0
     operational_sets = []
-
-    if len(psd.channel_shape) == 2:
+    if psd.logdetC is not None:
+        # Near a coherent XYZ mode, summing nine signed entries of r† invC r
+        # can cancel even with an accurate inverse. Form (L^-1 a)†(L^-1 b).
+        left = psd._whiten_xyz(sig1.arr)
+        right = left if sig2 is sig1 else psd._whiten_xyz(sig2.arr)
+        out = 4 * psd.differential_component * xp.sum(
+            func(left.conj() * right), axis=(-2, -1)
+        )
+    elif len(psd.channel_shape) == 2:
         assert psd.shape[0] == psd.shape[1] == sig1.nchannels == sig2.nchannels
 
         # this avoids 9 inner products for 6 (with symmetry)
@@ -255,13 +264,6 @@ def inner_product(
     else:
         raise ValueError("# TODO")
 
-    if complex:
-        func = lambda x: x
-    else:
-        func = xp.real
-
-    # initialize
-    out = 0.0
     # x = freqs
 
     # ``sig1.conj() * sig2 * invC`` allocates TWO full-size temporaries per
@@ -512,6 +514,11 @@ def noise_likelihood_term(psd: SensitivityMatrixBase) -> float:
             ``prod(psd.shape[:-1])`` of them (one per trailing-axis line, e.g. the
             ``f = 0`` bin).
     """
+    factor = getattr(psd.basis_settings, "logdet_factor", 1.0)
+    logdet = getattr(psd, "logdetC", None)
+    if logdet is not None:
+        return -factor * logdet.sum()
+
     # Backend-generic (numpy / cupy): the detC / psd arrays follow the domain's
     # array module, so resolve xp from them rather than hardcoding numpy.
     xp = get_array_module(psd.detC)
@@ -526,7 +533,6 @@ def noise_likelihood_term(psd: SensitivityMatrixBase) -> float:
     detC = psd.detC
     keep = (detC != 0.0) & (~xp.isinf(detC)) & (~xp.isnan(detC))
 
-    factor = getattr(psd.basis_settings, "logdet_factor", 1.0)
     nl_val = -factor * xp.sum(xp.log(xp.abs(detC[keep])))
     return nl_val
 

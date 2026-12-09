@@ -794,6 +794,11 @@ class EreborFit(StockGlobalFit):
             EreborGeneralSettings: The resolved copy (``self.general`` itself
             only receives the :meth:`resolve_data_source` edits).
         """
+        sensitivity_kwargs = self.general.sensitivity_init_kwargs or {}
+        if sensitivity_kwargs.get("xyz_covariance_fn") is not None:
+            from ...run import _validate_sampled_xyz_branches
+
+            _validate_sampled_xyz_branches(self.branches)
         self.resolve_data_source()
         gs = deepcopy(self.general)
         self.adjust_general(gs)

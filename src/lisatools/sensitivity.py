@@ -52,6 +52,7 @@ import os
 import time
 import warnings
 from abc import ABC
+from contextlib import nullcontext
 from copy import deepcopy
 from typing import Any, Callable, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
@@ -1898,6 +1899,10 @@ class SensitivityMatrixBase:
         new_mat.sens_mat = self.sens_mat[(Ellipsis,) + basis_idx]
         new_mat.detC = self.detC[basis_idx]
         new_mat.invC = self.invC[(Ellipsis,) + basis_idx]
+        logdet = self.logdetC
+        if logdet is not None:
+            new_mat._logdetC = logdet[basis_idx]
+            new_mat._xyz_factor = self._xyz_factor[basis_idx]
 
         # now set skip_inv_det to False
         new_mat.do_inv_det = True
@@ -1939,6 +1944,10 @@ class SensitivityMatrixBase:
         non-finite ``invC`` entries are set to ``0`` and non-finite ``detC`` to ``1``.
         """
         
+        if hasattr(self, "_logdetC"):
+            self._factor_sampled_xyz()
+            return
+
         # Check if a custom array module is used (like cupy), fallback to numpy
         try:
             xp = get_array_module(self.sens_mat)
@@ -2026,6 +2035,43 @@ class SensitivityMatrixBase:
             self._detC = xp.where(det_bad, xp.ones_like(self._detC), self._detC)
 
         self._inv_det_dirty = False
+
+    def _factor_sampled_xyz(self, *, already_hermitian=False):
+        """Derive the FD precision and log determinant from the same Cholesky factor."""
+        xp = self.basis_settings.xp
+        if not already_hermitian:
+            self.sens_mat = _hermitian_xyz(self.sens_mat, xp)
+        factor = _xyz_cholesky(self.sens_mat, xp)
+        with np.errstate(over="ignore", invalid="ignore"):
+            inverse_factor = xp.linalg.inv(factor)
+            precision = inverse_factor.conj().swapaxes(-1, -2) @ inverse_factor
+        if not bool(xp.all(xp.isfinite(precision))):
+            raise InvalidXYZCovariance("XYZ precision is outside the representable range.")
+        self._xyz_factor = factor
+        self._invC = xp.moveaxis(precision, 0, -1)
+        self._logdetC = 2 * xp.log(factor.diagonal(axis1=-2, axis2=-1).real).sum(axis=-1)
+        # detC is a compatibility view. The likelihood consumes logdetC directly,
+        # including for finite covariances whose determinant under/overflows.
+        with np.errstate(over="ignore", under="ignore"):
+            self._detC = xp.exp(self._logdetC)
+        self._inv_det_dirty = False
+
+    @property
+    def logdetC(self):
+        """Per-bin log determinant when using the sampled-XYZ factorization."""
+        if hasattr(self, "_logdetC") and self._inv_det_dirty and self.do_inv_det:
+            self._factor_sampled_xyz()
+        return getattr(self, "_logdetC", None)
+
+    def _whiten_xyz(self, signal):
+        """Solve L w = r per frequency, with optional leading signal batch."""
+        self.compute_inv_det()
+        xp = self.basis_settings.xp
+        lower = self._xyz_factor.transpose(1, 2, 0)
+        x = signal[..., 0, :] / lower[0, 0].real
+        y = (signal[..., 1, :] - lower[1, 0] * x) / lower[1, 1].real
+        z = (signal[..., 2, :] - lower[2, 0] * x - lower[2, 1] * y) / lower[2, 2].real
+        return xp.stack((x, y, z), axis=-2)
             
     @property
     def invC(self) -> np.ndarray:
@@ -2093,6 +2139,8 @@ class SensitivityMatrixBase:
 
         new = SensitivityMatrixBase(self.basis_settings)
         new.sens_mat = op(self.sens_mat, other_arr)
+        if hasattr(self, "_logdetC") or hasattr(other, "_logdetC"):
+            new._logdetC = None  # inherit the factorization policy on the next read
         return new
 
     def __add__(self, other):
@@ -4574,8 +4622,36 @@ class InvalidXYZCovariance(ValueError):
     """A proposed XYZ spectrum is outside the Hermitian positive-definite domain."""
 
 
+def _hermitian_xyz(matrix, xp):
+    adjoint = matrix.swapaxes(0, 1).conj()
+    if not bool(xp.all(xp.isfinite(matrix))) or not bool(
+        xp.allclose(matrix, adjoint, rtol=1e-12, atol=0)
+    ):
+        raise InvalidXYZCovariance("XYZ covariance must be finite and Hermitian.")
+    # Remove roundoff asymmetry and own the array, even for a reused callback buffer.
+    return 0.5 * matrix + 0.5 * adjoint
+
+
+def _xyz_cholesky(matrix, xp):
+    # CuPy ignores cuSOLVER error codes by default, so a failed factorization
+    # could otherwise leave a partially factored but finite matrix.
+    solver_errors = nullcontext()
+    if xp is not np:
+        from cupyx import errstate
+        solver_errors = errstate(linalg="raise")
+    try:
+        with solver_errors:
+            factor = xp.linalg.cholesky(xp.moveaxis(matrix, -1, 0))
+    except np.linalg.LinAlgError as exc:
+        raise InvalidXYZCovariance("XYZ covariance must be positive definite at every bin.") from exc
+    if not bool(xp.all(xp.isfinite(factor))):
+        raise InvalidXYZCovariance("XYZ covariance must be positive definite at every bin.")
+    return factor
+
+
 class _SampledXYZNoise(NoiseComponent):
     name = "sampled_xyz"
+    validated_as_total = False  # the standalone instrument needs only the final factorization
 
     def __init__(self, covariance_fn, params):
         self.covariance_fn = covariance_fn
@@ -4588,15 +4664,9 @@ class _SampledXYZNoise(NoiseComponent):
             raise ValueError(
                 f"Expected (3, 3, {settings.N_active}) XYZ covariance, got {matrix.shape}."
             )
-        adjoint = matrix.swapaxes(0, 1).conj()
-        if not bool(xp.all(xp.isfinite(matrix))) or not bool(
-            xp.allclose(matrix, adjoint, rtol=1e-12, atol=0)
-        ):
-            raise InvalidXYZCovariance("XYZ covariance must be finite and Hermitian.")
-        # Remove roundoff asymmetry and own the array, even for a reused model buffer.
-        matrix = 0.5 * matrix + 0.5 * adjoint
-        if not bool(xp.all(xp.linalg.eigvalsh(xp.moveaxis(matrix, -1, 0)) > 0)):
-            raise InvalidXYZCovariance("XYZ covariance must be positive definite at every bin.")
+        matrix = _hermitian_xyz(matrix, xp)
+        if not self.validated_as_total:
+            _xyz_cholesky(matrix, xp)
         return matrix
 
 
@@ -7947,6 +8017,10 @@ class CompositeSensitivityBackend(SensitivityBackendBase):
             sgwb_params=sgwb_params,
             fixed_covariances=fixed_covariances,
         )
+        if (params is not None or "psd" in (fixed_covariances or {})) and getattr(
+            self, "xyz_covariance_fn", None
+        ) is not None:
+            matrix._factor_sampled_xyz()
         return matrix
 
     def _build_matrix(
@@ -8001,8 +8075,13 @@ class CompositeSensitivityBackend(SensitivityBackendBase):
         # ``_bases`` entry (the instrument basis cache is keyed on
         # ``id(settings)`` + current device) instead of touching the
         # primary device's arrays.
-        _tmp = CompositeSensitivityMatrix(
+        only_sampled_xyz = len(components) == 1 and isinstance(components[0], _SampledXYZNoise)
+        if only_sampled_xyz:
+            components[0].validated_as_total = True
+        matrix = CompositeSensitivityMatrix(
             basis_settings if basis_settings is not None else self.basis_settings,
             components,
         )
-        return _tmp
+        if params is not None and getattr(self, "xyz_covariance_fn", None) is not None:
+            matrix._factor_sampled_xyz(already_hermitian=only_sampled_xyz)
+        return matrix

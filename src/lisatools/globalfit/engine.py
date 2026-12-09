@@ -711,8 +711,11 @@ class GeneralSetup(Setup, GeneralSettings):
             "coarse_use_ws": bool(getattr(self, "coarse_use_ws", True)),
         }
         covariance_fn = sensitivity_init_kwargs.get("xyz_covariance_fn")
-        if hasattr(covariance_fn, "model_identity"):
-            self.noise_model_identity["instrument_component"] = covariance_fn.model_identity
+        if covariance_fn is not None:
+            model_id = getattr(covariance_fn, "model_identity", None)
+            if model_id is not None and (not isinstance(model_id, str) or not model_id.strip()):
+                raise ValueError("xyz_covariance_fn.model_identity must be a nonempty string")
+            self.noise_model_identity.update(sampled_xyz=True, instrument_component=model_id or "")
         self.logger.info("[noise-model-identity] %s", self.noise_model_identity)
         # Publish the RESOLVED kwargs as the single source of truth. This
         # method works on a copy, so without the write-back the attribute

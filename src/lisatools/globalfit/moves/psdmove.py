@@ -262,6 +262,8 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
             :class:`~lisatools.sensitivity.CompositeSensitivityBackend` on the
             stock WDM runs, an :class:`~lisatools.sensitivity.XYZSensitivityBackend`
             on the kernel fast path).
+        fixed_galfor_params: Physical foreground parameters for a sampled XYZ
+            run that pins the foreground without a ``galfor`` branch.
         psd_transform_fn: TransformContainer for transforming the PSD parameters.
         galfor_transform_fn: TransformContainer for transforming the galactic
             foreground parameters. NOTE the long-standing order convention is
@@ -419,6 +421,7 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         max_logl_mode: bool = False,
         psd_kwargs: dict = {},
         sensitivity_backend: XYZSensitivityBackend = None,
+        fixed_galfor_params=None,
         psd_transform_fn: TransformContainer = None,
         galfor_transform_fn: TransformContainer = None,
         sgwb_transform_fn: TransformContainer = None,
@@ -528,6 +531,7 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         self._fixed_total_loglike_frequency_terms = None
 
         self.sensitivity_backend = sensitivity_backend
+        self.fixed_galfor_params = fixed_galfor_params
         self.psd_transform_fn = psd_transform_fn
         self.galfor_transform_fn = galfor_transform_fn
         self.sgwb_transform_fn = sgwb_transform_fn
@@ -1137,6 +1141,8 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         # working for runs without an sgwb branch.
         psd_params = self._to_physical(self.psd_transform_fn, psd_params)
         galfor_params = self._to_physical(self.galfor_transform_fn, galfor_params)
+        if galfor_params is None:
+            galfor_params = getattr(self, "fixed_galfor_params", None)
         sgwb_params = self._to_physical(self.sgwb_transform_fn, sgwb_params)
         fixed = getattr(self, "_fixed_component_covariances", {}).get(
             int(walker_index), {}
