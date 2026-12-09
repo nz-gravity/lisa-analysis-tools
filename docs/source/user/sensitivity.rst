@@ -213,6 +213,23 @@ instrument (:class:`~lisatools.sensitivity.UnequalArmInstrumentNoise` with its
 :class:`~lisatools.sensitivity.CompositeSensitivityBackend` builds one such matrix per walker
 from the sampled ``psd`` and ``galfor`` parameters.
 
+For a noise-only FD fit, set ``fit.general.sensitivity_init_kwargs["xyz_covariance_fn"]``
+to a callable (initialize the kwargs dict if needed). Configure the existing ``psd``
+branch with the real-valued dimensions, prior and optional transform for that model.
+Sampled XYZ supports the ``psd``, ``galfor`` and ``sgwb`` branches. The compiled
+FD Galactic-binary likelihood uses only the real part of the precision matrix.
+To resume a sampled run, give the callable a nonempty string ``model_identity``
+that identifies its covariance model and parameterization. Change the identifier
+when the meaning of a stored row changes. An anonymous callable can start a fresh run.
+
+The callable receives ``(settings, params)``, one transformed row at a time, and returns
+a physical one-sided XYZ spectral matrix of shape ``(3, 3, settings.N_active)`` on
+``settings.f_arr``. Entry ``[i, j, k]`` uses the convention :math:`E[z_i z_j^*]`.
+This supplies the instrument term. Include foreground, SGWB or extra components
+only for noise contributions outside that matrix. Each bin must be finite,
+Hermitian and positive definite. A proposal outside that support scores
+:math:`-\infty`; a wrong array shape raises a configuration error.
+
 .. autoclass:: lisatools.sensitivity.SensitivityBackendBase
     :members:
     :show-inheritance:

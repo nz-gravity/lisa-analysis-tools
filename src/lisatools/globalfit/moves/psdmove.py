@@ -70,6 +70,7 @@ from ...analysiscontainer import AnalysisContainerArray
 from ...diagnostic import (
     batched_residual_full_source_and_noise_likelihoods,
     psd_debug_checks_enabled,
+    residual_full_source_and_noise_likelihood,
 )
 from ...domaincomputation import DomainComputationGroupArray
 from ...domains import (
@@ -85,6 +86,7 @@ from ...sensitivity import (
     CompositeSensitivityBackend,
     GalacticForeground,
     InstrumentNoise,
+    InvalidXYZCovariance,
     SGWB,
     XYZSensitivityBackend,
 )
@@ -260,6 +262,8 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
             :class:`~lisatools.sensitivity.CompositeSensitivityBackend` on the
             stock WDM runs, an :class:`~lisatools.sensitivity.XYZSensitivityBackend`
             on the kernel fast path).
+        fixed_galfor_params: Physical foreground parameters for a sampled XYZ
+            run that pins the foreground without a ``galfor`` branch.
         psd_transform_fn: TransformContainer for transforming the PSD parameters.
         galfor_transform_fn: TransformContainer for transforming the galactic
             foreground parameters. NOTE the long-standing order convention is
@@ -417,6 +421,7 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         max_logl_mode: bool = False,
         psd_kwargs: dict = {},
         sensitivity_backend: XYZSensitivityBackend = None,
+        fixed_galfor_params=None,
         psd_transform_fn: TransformContainer = None,
         galfor_transform_fn: TransformContainer = None,
         sgwb_transform_fn: TransformContainer = None,
@@ -526,6 +531,7 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         self._fixed_total_loglike_frequency_terms = None
 
         self.sensitivity_backend = sensitivity_backend
+        self.fixed_galfor_params = fixed_galfor_params
         self.psd_transform_fn = psd_transform_fn
         self.galfor_transform_fn = galfor_transform_fn
         self.sgwb_transform_fn = sgwb_transform_fn
@@ -1019,6 +1025,11 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
 
         return ll.get() if hasattr(ll, "get") else ll
 
+    @property
+    def _uses_xyz_covariance(self) -> bool:
+        backend = getattr(self, "sensitivity_backend", None)
+        return getattr(backend, "xyz_covariance_fn", None) is not None
+
     def _kernel_fast_path_available(self, has_sgwb: bool = False) -> bool:
         """True when the C++ XYZ sensitivity kernel can score this proposal.
 
@@ -1029,7 +1040,7 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         branch — the kernel has no SGWB component, so scoring an sgwb-bearing
         model through it (sampled or fixed) would silently drop that term.
         """
-        if has_sgwb:
+        if has_sgwb or self._uses_xyz_covariance:
             return False
         if self.sensitivity_backend is None:
             return False
@@ -1130,6 +1141,8 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         # working for runs without an sgwb branch.
         psd_params = self._to_physical(self.psd_transform_fn, psd_params)
         galfor_params = self._to_physical(self.galfor_transform_fn, galfor_params)
+        if galfor_params is None:
+            galfor_params = getattr(self, "fixed_galfor_params", None)
         sgwb_params = self._to_physical(self.sgwb_transform_fn, sgwb_params)
         fixed = getattr(self, "_fixed_component_covariances", {}).get(
             int(walker_index), {}
@@ -1783,6 +1796,8 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
                 f"sensitivity backend is {type(backend).__name__}, "
                 "not CompositeSensitivityBackend"
             )
+        if self._uses_xyz_covariance:
+            return _no("the link-noise basis cannot represent a sampled XYZ matrix")
         if backend._instrument_basis_cache is None:
             return _no("instrument basis cache disabled")
         if not issubclass(backend.instrument_component_cls, InstrumentNoise):
@@ -2398,6 +2413,29 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
             return np.zeros(0, dtype=float)
         has_galfor = galfor_coords is not None
         has_sgwb = sgwb_coords is not None
+
+        if self._uses_xyz_covariance:
+            # Score private matrices against the live residual. In particular, never
+            # repack a trial invC into the buffer shared by the published containers.
+            scores = np.full(n, -np.inf)
+
+            def score_xyz(row):
+                w = int(walker_inds_keep[row])
+                with device_context(self.acs.xp, self._walker_device(w)):
+                    try:
+                        matrix = self._build_sensitivity_for_walker(
+                            w, psd_coords[row],
+                            galfor_coords[row] if has_galfor else None,
+                            sgwb_coords[row] if has_sgwb else None,
+                        )
+                    except InvalidXYZCovariance:
+                        return
+                    scores[row] = float(
+                        residual_full_source_and_noise_likelihood(self.acs[w].data_res_arr, matrix)
+                    )
+
+            self._run_rows_per_split(score_xyz, range(n), walker_inds_keep)
+            return scores
 
         if self._kernel_fast_path_available(has_sgwb=has_sgwb):
             input_args = [psd_coords, galfor_coords] if has_galfor else [psd_coords]
@@ -3812,6 +3850,8 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
                 "forced_noise_step: the shifted coordinates leave the prior on "
                 f"{int(np.sum(np.isinf(logp)))} of {logp.size} rows of this body.")
         logl = ctx.init_like_fn(coords, logp=logp, supps=tmp_state.supplemental)[0]
+        if self._uses_xyz_covariance and not np.all(np.isfinite(logl)):
+            raise ValueError("Forced noise step would publish an invalid XYZ covariance.")
         tmp_state.log_prior = logp
         tmp_state.log_like = np.asarray(logl)
         return tmp_state, np.ones((ctx.nt_mod, ctx.nwalkers_mod), dtype=bool)

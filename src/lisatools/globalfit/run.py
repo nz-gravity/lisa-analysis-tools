@@ -228,6 +228,26 @@ def null_check_only() -> bool:
     return os.environ.get("NULL_CHECK_ONLY", "").strip().lower() in _NULL_CHECK_TRUE
 
 
+def _check_xyz_restart(stored, configured, path):
+    """Require the same named callback before reusing sampled XYZ coordinates."""
+    stored = stored or {}
+    configured = configured or {}
+    saved_component = stored.get("instrument_component")
+    saved_xyz = stored.get("sampled_xyz", False)
+    new_xyz = configured.get("sampled_xyz", False)
+    component = configured.get("instrument_component")
+    if new_xyz and not component:
+        raise ValueError(
+            f"Cannot resume {path!r}: a sampled XYZ callback needs a stable "
+            "xyz_covariance_fn.model_identity before starting its chain"
+        )
+    if saved_xyz != new_xyz or (new_xyz and saved_component != component):
+        raise ValueError(
+            f"Cannot resume {path!r}: instrument_component or sampled_xyz differs "
+            f"(stored {(saved_component, saved_xyz)!r}, configured {(component, new_xyz)!r})"
+        )
+
+
 def check_store_branch_ndims(stored_ndims, config_ndims, backend_path):
     """Refuse a resume whose stored per-branch ndim differs from the config.
 
@@ -782,6 +802,18 @@ def _periodic_names_to_indices(per_dict: dict, transform) -> dict:
 CurrentInfoGlobalFit = GlobalFitSetup
 
 
+def _validate_sampled_xyz_branches(branches):
+    from .moves.psdmove import PSDMove
+
+    sources = set(branches).difference(PSDMove.NOISE_BRANCHES)
+    if sources:
+        raise ValueError(
+            "Sampled XYZ covariance requires a noise-only fit. "
+            f"Remove source branches {sorted(sources)}. The FD Galactic-binary "
+            "likelihood discards imaginary cross-channel precision."
+        )
+
+
 class GlobalFit:
     """The global-fit RUNNER: builds and drives the MCMC sampling run.
 
@@ -880,6 +912,10 @@ class GlobalFit:
                 spares, synchronous backend saving.
         """
 
+        # A source branch can also be appended after the stock fit was built.
+        sensitivity = getattr(curr.general_info, "sensitivity_backend", None)
+        if getattr(sensitivity, "xyz_covariance_fn", None) is not None:
+            _validate_sampled_xyz_branches(curr.branch_names)
         self.comm = comm if comm is not None else MPI.COMM_SELF
         self.curr = curr
         self.rank = self.comm.Get_rank()
@@ -1443,6 +1479,20 @@ class GlobalFit:
             validate=self._midit_checkpoint_validate,
             logger_=self.logger,
         )
+        noise_identity = getattr(self.curr.general_info, "noise_model_identity", None)
+        if _ckpt is not None:
+            try:
+                _check_xyz_restart(
+                    _ckpt[1].get("noise_model_identity"), noise_identity,
+                    midit_checkpoint.checkpoint_path(backend_path),
+                )
+            except ValueError as exc:
+                self.logger.warning("Ignoring incompatible checkpoint. %s", exc)
+                _ckpt = None
+        if _stored_it or (_ckpt is not None and backend is not None):
+            _check_xyz_restart(
+                backend.read_noise_model_identity(), noise_identity, backend_path,
+            )
         if _ckpt is not None:
             state, _ckpt_meta = _ckpt
             self.logger.info(
@@ -1572,29 +1622,22 @@ class GlobalFit:
                 sub_backend=self.engine_info.branch_backends,
             )
             _restart_backend.check_format_version("past_file_for_start")
+            _check_xyz_restart(
+                _restart_backend.read_noise_model_identity(), noise_identity, file_for_restart,
+            )
             state = _restart_backend.get_last_sample()  # .get_a_sample(0)
 
-            # TODO: adjust this so it is automated
-            _nt_gb = self._branch_ntemps("gb")
-            band_temps = np.zeros((len(self.curr.source_info["gb"].band_edges) - 1, _nt_gb))
-            state.sub_states["gb"].initialize_band_information(
-                self.nwalkers,
-                _nt_gb,
-                self.curr.source_info["gb"].band_edges,
-                band_temps,
-                cap_edges=_branch_cap_edges(self.curr.source_info["gb"]),
-                leaf_cap_per_walker=bool(getattr(
-                    self.curr.source_info["gb"], "leaf_cap_per_walker", False
-                )),
-                search_stage_per_walker=bool(getattr(
-                    self.curr.source_info["gb"],
-                    "search_stage_per_walker", False,
-                )),
-                search_shutoff_per_walker=bool(getattr(
-                    self.curr.source_info["gb"],
-                    "search_shutoff_per_walker", False,
-                )),
-            )
+            gb = self.curr.source_info.get("gb")
+            if gb is not None:
+                _nt_gb = self._branch_ntemps("gb")
+                band_temps = np.zeros((len(gb.band_edges) - 1, _nt_gb))
+                state.sub_states["gb"].initialize_band_information(
+                    self.nwalkers, _nt_gb, gb.band_edges, band_temps,
+                    cap_edges=_branch_cap_edges(gb),
+                    leaf_cap_per_walker=bool(getattr(gb, "leaf_cap_per_walker", False)),
+                    search_stage_per_walker=bool(getattr(gb, "search_stage_per_walker", False)),
+                    search_shutoff_per_walker=bool(getattr(gb, "search_shutoff_per_walker", False)),
+                )
 
         if state is None:
             self.logger.info(
@@ -3023,6 +3066,7 @@ class GlobalFit:
                 backend.write_noise_model_identity(noise_identity)
             else:
                 stored = backend.read_noise_model_identity()
+                _check_xyz_restart(stored, noise_identity, backend_path)
                 if stored is None:
                     non_default = (
                         noise_identity.get("unequal_arm")
@@ -3086,6 +3130,7 @@ class GlobalFit:
         if getattr(general_info, "midit_checkpoint", True):
             midit_checkpoint.arm(
                 backend_path,
+                noise_model_identity=noise_identity,
                 min_interval=float(
                     getattr(general_info, "midit_checkpoint_min_interval", 600.0)
                 ),
@@ -3095,6 +3140,8 @@ class GlobalFit:
                     else 0
                 ),
             )
+        else:
+            midit_checkpoint.disarm()
 
         self.run_backend = backend
         return backend

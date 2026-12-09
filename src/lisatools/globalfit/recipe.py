@@ -5939,6 +5939,12 @@ def build_noise_moves(
         ensemble_scale_tries=int(getattr(lead_info, "ensemble_scale_tries", 4) or 4),
     )
 
+    if galfor_info is None and getattr(
+        general_info.sensitivity_backend, "xyz_covariance_fn", None
+    ) is not None:
+        fixed_noise = getattr(general_info, "fixed_psd_kwargs", None) or {}
+        move_kwargs["fixed_galfor_params"] = fixed_noise.get("galfor_params")
+
     tag = "+".join(sampled_branches)
     search_move = PSDMove(
         acs, priors, max_logl_mode=True, name=f"{tag} search move", **move_kwargs

@@ -98,6 +98,7 @@ def arm(
     main_file_path: str,
     min_interval: float = 600.0,
     stored_iteration: int = 0,
+    noise_model_identity: dict | None = None,
 ) -> None:
     """Enable checkpointing for this process.
 
@@ -118,6 +119,7 @@ def arm(
             time; :func:`note_saved` ticks it on every subsequent
             ``save_step`` so checkpoints record how much of the chain the
             store already holds.
+        noise_model_identity: The resolved model that produced this run's coordinates.
     """
     _STATE["enabled"] = True
     _STATE["path"] = checkpoint_path(main_file_path)
@@ -125,6 +127,7 @@ def arm(
     _STATE["min_interval"] = float(min_interval)
     _STATE["last_write"] = time.monotonic()
     _STATE["stored_iteration"] = int(stored_iteration)
+    _STATE["noise_model_identity"] = dict(noise_model_identity or {})
     logger.info(
         "[MIDIT_CKPT] armed: %s (min interval %.0f s, store at iteration %d)",
         _STATE["path"], _STATE["min_interval"], _STATE["stored_iteration"],
@@ -226,6 +229,7 @@ def maybe_write(
             "stored_iteration": int(_STATE["stored_iteration"]),
             "tag": str(tag),
             "unix_time": time.time(),
+            "noise_model_identity": _STATE["noise_model_identity"],
         }
         # TODO(checkpoint size): the payload is dominated by ALLOCATED leaf
         # capacity, not occupied sources. Measured on the 3-mo v8 probe (job
