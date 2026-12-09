@@ -63,6 +63,13 @@ logger = logging.getLogger(__name__)
 PSD_PRIOR_RANGE = ((6.0e-12, 20.0e-11), (1.0e-15, 20.0e-14))
 
 
+def default_noise_ladder(ndim, ntemps):
+    """Include a prior-only hot rung only when there is also a cold rung."""
+    if ntemps == 1:
+        return np.ones(1)
+    return make_ladder(ndim * 10, Tmax=np.inf, ntemps=ntemps)
+
+
 def psd_prior_dict(log_sampling: bool = False) -> dict:
     """``{label: uniform_dist}`` for the 2-param instrument PSD branch.
 
@@ -180,8 +187,8 @@ class PSDSettings(Settings):
         model_name: Instrument model name; ``None`` -> the backend default.
         log_sampling: Sample ``ln(Soms_d), ln(Sa_a)`` over the same support.
             Env ``PSD_LOG_SAMPLING``. Default ``False`` (launchers unset).
-        inner_move_kind: PSDMove inner proposal, ``"eigen"`` or ``"stretch"``;
-            ``None`` resolves from the walker count. Env
+        inner_move_kind: PSDMove inner proposal, ``"eigen"``, ``"coordinate"`` or
+            ``"stretch"``. ``None`` resolves from the local walker count. Env
             ``PSD_INNER_MOVE_KIND``.
         eigen_refresh_every: Proposes between eigen-table refreshes. Env
             ``PSD_EIGEN_REFRESH``. Default 10.
@@ -212,6 +219,8 @@ class PSDSettings(Settings):
     injection: Optional[np.ndarray] = None
     # TODO check: keep/remove/document -- field has no reader anywhere (spline-PSD placeholder)
     nknots: Optional[int] = None
+    # Optional sampling-basis pilot for a fresh PSD chain (one row).
+    start_coords: Optional[np.ndarray] = None
     num_prop_repeats: int = dataclasses.field(
         default_factory=env_default("PSD_NUM_PROP_REPEATS", 50, int)
     )
@@ -238,9 +247,7 @@ class PSDSettings(Settings):
     log_sampling: bool = dataclasses.field(
         default_factory=env_default("PSD_LOG_SAMPLING", False, bool)
     )
-    # Inner proposal of the PSDMove sampling this block: `eigen` (per-rung
-    # info-matrix axes; the one-walker default) or `stretch` (needs >= 2
-    # walkers). See PSDMove._resolve_inner_kind.
+    # See PSDMove._resolve_inner_kind for the local ensemble requirements.
     inner_move_kind: typing.Optional[str] = dataclasses.field(
         default_factory=env_default("PSD_INNER_MOVE_KIND", None, str)
     )
@@ -303,7 +310,7 @@ class PSDSetup(Setup):
         Fills (only when unset): ``initialize_kwargs``, ``priors``
         (:func:`psd_prior_dict` in the basis :func:`check_psd_log_sampling`
         allows), ``transform`` (log basis only), ``betas``
-        (``make_ladder(10 * ndim, Tmax=inf, ntemps=ntemps)``) and
+        (:func:`default_noise_ladder`) and
         ``other_tempering_kwargs`` (``permute=False``).
 
         Raises:
@@ -331,8 +338,7 @@ class PSDSetup(Setup):
         if self.betas is None:
             # the psd move's own ladder, sized by the ntemps knob (an
             # explicit betas array wins and defines its own ntemps)
-            betas = make_ladder(self.ndim * 10, Tmax=np.inf, ntemps=self.ntemps)
-            self.betas = betas
+            self.betas = default_noise_ladder(self.ndim, self.ntemps)
 
         if self.other_tempering_kwargs is None:
             self.other_tempering_kwargs = dict(permute=False)
@@ -917,8 +923,8 @@ class GalForSetup(Setup):
 
         Fills (only when unset): ``initialize_kwargs``, ``priors``
         (:func:`galfor_prior_dict` in the allowed basis), ``transform`` (log
-        basis only), ``betas`` (``make_ladder(10 * ndim, Tmax=inf,
-        ntemps=ntemps)``) and ``other_tempering_kwargs`` (``permute=False``).
+        basis only), ``betas`` (:func:`default_noise_ladder`) and
+        ``other_tempering_kwargs`` (``permute=False``).
 
         Raises:
             ValueError: From :func:`check_galfor_log_sampling` or the prior
@@ -943,8 +949,7 @@ class GalForSetup(Setup):
         if self.betas is None:
             # the galfor move's own ladder, sized by the ntemps knob
             # (GALFOR_NTEMPS; an explicit betas array wins)
-            betas = make_ladder(self.ndim * 10, Tmax=np.inf, ntemps=self.ntemps)
-            self.betas = betas
+            self.betas = default_noise_ladder(self.ndim, self.ntemps)
 
         if self.other_tempering_kwargs is None:
             self.other_tempering_kwargs = dict(permute=False)
@@ -1358,7 +1363,11 @@ def prepare_psd_branch(psd, psd_injection=None):
         psd.priors = {"psd": ProbDistContainer(psd_prior_dict(log_sampling))}
     if log_sampling and psd.transform is None:
         psd.transform = make_psd_log_transform_container()
-    if psd.injection is None and psd_injection is not None:
+    if (
+        psd.injection is None
+        and psd_injection is not None
+        and getattr(psd, "start_coords", None) is None
+    ):
         injection = np.asarray(psd_injection, dtype=float)
         psd.injection = np.log(injection) if log_sampling else injection
     return psd

@@ -387,6 +387,15 @@ if not _live:                                   # only a backup survived
 h5path = os.path.join(RUN_DIR, (_live or _h5s)[0])
 f = h5py.File(h5path, "r")
 g = f["global_fit"]
+from lisatools.globalfit.monitor._identity import sampled_xyz_model
+
+if sampled_xyz_model(g):
+    # The detailed campaign figures reconstruct a two-parameter link-noise model.
+    f.close()
+    from lisatools.globalfit.monitor._short import build_short_monitor
+    build_short_monitor(RUN_DIR, OUT, mojito=os.environ.get("MOJITO_INFO_PATH"))
+    raise SystemExit(0)
+
 ll_all = g["log_like"][:, 0, 0, :]
 filled = np.where(np.any(ll_all != 0.0, axis=1))[0]
 NIT = int(filled.max()) + 1 if filled.size else 0

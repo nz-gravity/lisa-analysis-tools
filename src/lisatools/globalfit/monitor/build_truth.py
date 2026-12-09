@@ -334,6 +334,7 @@ def latest_iteration(store):
     """
     with h5py.File(store, "r") as f:
         g = f["global_fit"]
+        _require_link_noise(g)
         ll = g["log_like"][:, 0, 0, :]
         filled = np.where(np.any(ll != 0.0, axis=1))[0]
         if not filled.size:
@@ -354,6 +355,13 @@ def latest_iteration(store):
                 return it
     raise RuntimeError(
         f"{store}: no iteration carries written psd AND galfor chains.")
+
+
+def _require_link_noise(group):
+    from lisatools.globalfit.monitor._identity import sampled_xyz_model
+
+    if sampled_xyz_model(group):
+        raise ValueError("Truth-set sensitivities require link-noise coordinates. This run samples an XYZ covariance.")
 
 
 def fitted_noise(store, it):
@@ -385,6 +393,7 @@ def fitted_noise(store, it):
 
     with h5py.File(store, "r") as f:
         g = f["global_fit"]
+        _require_link_noise(g)
         psd = np.median(np.asarray(g["chain"]["psd"][it, 0, 0, :, 0, :]),
                         axis=0)
         gal = np.median(np.asarray(g["chain"]["galfor"][it, 0, 0, :, 0, :]),

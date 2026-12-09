@@ -89,6 +89,8 @@ optional-dependencies.doc = [
   "corner",
 ]
 
+optional-dependencies.logpspline = ["LogPSplinePSD>=1.1,<2"]
+
 optional-dependencies.sampling = [
   "eryn",
   "fastlisaresponse",

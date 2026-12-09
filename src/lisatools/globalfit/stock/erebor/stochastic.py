@@ -24,7 +24,6 @@ import typing
 from typing import Optional
 
 import numpy as np
-from eryn.moves.tempering import make_ladder
 from eryn.prior import ProbDistContainer, uniform_dist
 from eryn.utils import TransformContainer
 
@@ -33,6 +32,7 @@ from ...hdfbackend import ModuleSubBackend
 from ...state import ModuleSubState
 from ...loginfo import init_logger
 from ..base import env_default
+from .noise import default_noise_ladder
 
 
 @dataclasses.dataclass
@@ -145,7 +145,7 @@ class SGWBSetup(Setup):
         ``initialize_kwargs``, ``priors`` (``log10_A ~ U(-22, -18)``,
         ``alpha ~ U(-1, 2)``; this default range does not contain a loud
         injection such as ``log10_A = -9.5``), ``betas``
-        (``make_ladder(10 * ndim, Tmax=inf, ntemps=ntemps)``) and
+        (:func:`~lisatools.globalfit.stock.erebor.noise.default_noise_ladder`) and
         ``other_tempering_kwargs`` (``permute=False``).
 
         Raises:
@@ -175,8 +175,7 @@ class SGWBSetup(Setup):
         if self.betas is None:
             # the sgwb move's own ladder, sized by the ntemps knob
             # (SGWB_NTEMPS; an explicit betas array wins)
-            betas = make_ladder(self.ndim * 10, Tmax=np.inf, ntemps=self.ntemps)
-            self.betas = betas
+            self.betas = default_noise_ladder(self.ndim, self.ntemps)
 
         if self.other_tempering_kwargs is None:
             self.other_tempering_kwargs = dict(permute=False)

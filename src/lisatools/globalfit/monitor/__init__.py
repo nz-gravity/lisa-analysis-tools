@@ -742,10 +742,8 @@ def build_monitor(run_dir: str, out_path: Optional[str] = None, *,
         logger.info("monitor: mojito data from %s (%s)", _moj, _src)
     else:
         logger.warning(
-            "monitor: %s. The page will fall back to the analytic PSD "
-            "injection and DROP the residual-spectrum and "
-            "data/template/residual panels, with no error on the page "
-            "itself.", _src)
+            "monitor: %s. Panels requiring Mojito data are unavailable. "
+            "Stock link-noise panels use the analytic injection.", _src)
     # in_process=True (the default) renders without a child interpreter.
     # There is no GF_MONITOR_IN_PROCESS knob; the one restyled panel this
     # once cost is fixed (see build_monitor_in_process).
