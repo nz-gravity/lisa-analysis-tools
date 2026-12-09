@@ -4570,6 +4570,36 @@ class NoiseComponent:
         raise NotImplementedError
 
 
+class InvalidXYZCovariance(ValueError):
+    """A proposed XYZ spectrum is outside the Hermitian positive-definite domain."""
+
+
+class _SampledXYZNoise(NoiseComponent):
+    name = "sampled_xyz"
+
+    def __init__(self, covariance_fn, params):
+        self.covariance_fn = covariance_fn
+        self.params = np.array(params, copy=True)
+
+    def covariance(self, settings):
+        xp = settings.xp
+        matrix = xp.asarray(self.covariance_fn(settings, self.params), dtype=xp.complex128)
+        if matrix.shape != (3, 3, *settings.basis_shape_active):
+            raise ValueError(
+                f"Expected (3, 3, {settings.N_active}) XYZ covariance, got {matrix.shape}."
+            )
+        adjoint = matrix.swapaxes(0, 1).conj()
+        if not bool(xp.all(xp.isfinite(matrix))) or not bool(
+            xp.allclose(matrix, adjoint, rtol=1e-12, atol=0)
+        ):
+            raise InvalidXYZCovariance("XYZ covariance must be finite and Hermitian.")
+        # Remove roundoff asymmetry and own the array, even for a reused model buffer.
+        matrix = 0.5 * matrix + 0.5 * adjoint
+        if not bool(xp.all(xp.linalg.eigvalsh(xp.moveaxis(matrix, -1, 0)) > 0)):
+            raise InvalidXYZCovariance("XYZ covariance must be positive definite at every bin.")
+        return matrix
+
+
 class SeparableComponent(NoiseComponent):
     """A component whose covariance factorises as ``base_ij[basis] * M_ij[time]``.
 
@@ -7587,6 +7617,13 @@ class CompositeSensitivityBackend(SensitivityBackendBase):
             to every constructed matrix — e.g. a stationary SGWB. These are
             held by reference so they're built once and reused.
         force_backend: Backend selector, see :class:`SensitivityBackendBase`.
+        xyz_covariance_fn: Optional callable ``(settings, params) -> S`` replacing the
+            physical link-noise component for the sampled ``psd`` branch. Receives one
+            transformed parameter row. Return a finite Hermitian positive-definite
+            one-sided covariance in physical units, with ``S[i,j,f] = E[z_i conj(z_j)]``
+            in XYZ order and shape ``(3, 3, settings.N_active)`` on ``settings.f_arr``.
+            Use a deterministic, thread-safe callable that supports deepcopy/pickle.
+            Foreground, SGWB and extra components are still additive.
         cache_instrument_basis: Keep a backend-owned cache of the two unit-level
             instrument covariances (the linear fast path of
             :meth:`InstrumentNoise.base_covariance`). Default ``True``.
@@ -7630,10 +7667,14 @@ class CompositeSensitivityBackend(SensitivityBackendBase):
         extra_components: Optional[Sequence[NoiseComponent]] = None,
         force_backend: Optional[str] = None,
         cache_instrument_basis: bool = True,
+        xyz_covariance_fn=None,
     ):
         SensitivityBackendBase.__init__(
             self, settings, tdi_generation=tdi_generation, force_backend=force_backend
         )
+        if xyz_covariance_fn is not None and not isinstance(settings, domains.FDSettings):
+            raise ValueError("xyz_covariance_fn requires FDSettings on the native frequency grid.")
+        self.xyz_covariance_fn = xyz_covariance_fn
         self.model_name = model_name
         self.instrument_fill_nans = instrument_fill_nans
         # Two unit-level instrument covariances, reused across the per-walker
@@ -7706,7 +7747,9 @@ class CompositeSensitivityBackend(SensitivityBackendBase):
         per walker and reuse it for every temperature/repeat.
         """
         components = []
-        if params is not None:
+        if params is not None and getattr(self, "xyz_covariance_fn", None) is not None:
+            components.append(("psd", _SampledXYZNoise(self.xyz_covariance_fn, params)))
+        elif params is not None:
             Soms_d = float(params[0])
             Sa_a = float(params[1])
             model = self.instrument_model_cls(
