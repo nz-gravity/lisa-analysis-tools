@@ -618,6 +618,15 @@ class VerboseKnobTest(unittest.TestCase):
 
 
 class BranchCompositionTest(unittest.TestCase):
+    def test_sampled_xyz_rejects_source_branches_before_build(self):
+        from mpi4py import MPI
+        from tests.test_psd_move_xyz import xyz
+
+        fit = erebor.all_sources_lite(sensitivity_init_kwargs={"xyz_covariance_fn": xyz})
+        with self.assertRaisesRegex(ValueError, "noise-only fit.*'gb'.*imaginary"):
+            fit.run(comm=MPI.COMM_SELF)
+        self.assertFalse(fit.built)
+
     def test_add_remove_swap(self):
         fit = erebor.get_stock("all_sources")
         self.assertEqual(
