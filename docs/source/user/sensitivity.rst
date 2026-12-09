@@ -224,6 +224,38 @@ only for noise contributions outside that matrix. Each bin must be finite,
 Hermitian and positive definite. A proposal outside that support scores
 :math:`-\infty`; a wrong array shape raises a configuration error.
 
+Stationary LogPSplinePSD noise
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Install the optional ``logpspline`` extra and enable JAX float64
+(``JAX_ENABLE_X64=true``). For an FD ``erebor.noise_only_lite`` fit with
+user-supplied XYZ data, set up its existing PSD move before building::
+
+    from log_psplines import StationaryConfig, TimeSeries
+    from lisatools.logpspline_xyz import StationaryLogPSplineXYZ
+
+    # fd is the FDSettings for the data, excluding DC and Nyquist.
+    config = StationaryConfig(fmin=fd.f_arr[0], fmax=fd.f_arr[-1],
+                              wishart_floor_fraction=1e-3)
+    spline = StationaryLogPSplineXYZ(TimeSeries(xyz.T, t=times), config, fd)
+    fit.remove_branch("galfor")  # the spline describes the total noise here
+    fit.general.nwalkers = 2 * len(spline.initial)  # full-dimensional stretch ensemble
+    spline.install(fit, fd)
+    fit.run()
+
+The grid must match every active Erebor bin. A fresh run starts near the
+library's empirical spline coefficients. Eryn stores the sampled ``psd`` rows.
+Pass a stored row to ``spline.spectral_density(row)`` to recover a one-sided
+``(frequency, X/Y/Z, X/Y/Z)`` matrix in the original data units. Recreate the
+spline from the same XYZ series and config to interpret a saved chain.
+
+For ensembles with fewer walkers than dimensions plus one, the adapter selects
+Erebor's eigen-axis proposal when the proposal kind is unset.
+The PSD move scores the current source-subtracted residual at its own
+temperature and publishes the accepted cold covariance. Eryn's native
+``NUTSMove`` supports a single branch with one leaf and requires an untempered
+likelihood gradient. This adapter uses the existing Erebor PSD proposals.
+
 .. autoclass:: lisatools.sensitivity.SensitivityBackendBase
     :members:
     :show-inheritance:

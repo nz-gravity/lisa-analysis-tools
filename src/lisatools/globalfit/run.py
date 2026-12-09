@@ -1629,7 +1629,19 @@ class GlobalFit:
                     "fresh start: drawing '%s' priors, shape %s (RSS %.0f MB)",
                     key, shape, _rss_mb(),
                 )
-                coords[key] = priors[key].rvs(size=shape)
+                psd = self.curr.source_info.get(key) if key == "psd" else None
+                start = getattr(psd, "start_coords", None)
+                if start is None:
+                    coords[key] = priors[key].rvs(size=shape)
+                else:
+                    start = np.asarray(start, dtype=float)
+                    if start.shape != (self.engine_info.ndims[key],):
+                        raise ValueError("psd.start_coords must contain one sampling-basis row")
+                    coords[key] = seed_injection_coords(
+                        start[None], float(os.environ.get("PSD_START_FACTOR", "1e-5")),
+                        nt_draw, self.nwalkers,
+                        additive_start_widths={int(i): 1.0 for i in np.flatnonzero(start == 0)},
+                    )
             self.logger.info("fresh start: prior draws done (RSS %.0f MB)", _rss_mb())
             inds = {
                 key: np.zeros(
@@ -3024,8 +3036,10 @@ class GlobalFit:
             else:
                 stored = backend.read_noise_model_identity()
                 if stored is None:
+                    sensitivity = getattr(general_info, "sensitivity_backend", None)
                     non_default = (
-                        noise_identity.get("unequal_arm")
+                        getattr(sensitivity, "xyz_covariance_fn", None) is not None
+                        or noise_identity.get("unequal_arm")
                         or noise_identity.get("galfor_modulation")
                         or noise_identity.get("wdm_psd_method", "fold") != "fold"
                     )

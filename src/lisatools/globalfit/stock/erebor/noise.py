@@ -212,6 +212,8 @@ class PSDSettings(Settings):
     injection: Optional[np.ndarray] = None
     # TODO check: keep/remove/document -- field has no reader anywhere (spline-PSD placeholder)
     nknots: Optional[int] = None
+    # Optional sampling-basis pilot for a fresh PSD chain (one row).
+    start_coords: Optional[np.ndarray] = None
     num_prop_repeats: int = dataclasses.field(
         default_factory=env_default("PSD_NUM_PROP_REPEATS", 50, int)
     )
@@ -1358,7 +1360,11 @@ def prepare_psd_branch(psd, psd_injection=None):
         psd.priors = {"psd": ProbDistContainer(psd_prior_dict(log_sampling))}
     if log_sampling and psd.transform is None:
         psd.transform = make_psd_log_transform_container()
-    if psd.injection is None and psd_injection is not None:
+    if (
+        psd.injection is None
+        and psd_injection is not None
+        and getattr(psd, "start_coords", None) is None
+    ):
         injection = np.asarray(psd_injection, dtype=float)
         psd.injection = np.log(injection) if log_sampling else injection
     return psd
