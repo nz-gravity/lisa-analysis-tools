@@ -359,6 +359,8 @@ def read_store(store: str, run_dir: str, ns: dict, notes: list) -> dict:
     """
     import h5py
 
+    from ._identity import sampled_xyz_model
+
     S = dict(store=store, extract="_extract" in os.path.basename(store))
     with h5py.File(store, "r") as f:
         g = f["global_fit"]
@@ -430,7 +432,9 @@ def read_store(store: str, run_dir: str, ns: dict, notes: list) -> dict:
                     return None if a is None else np.asarray(a)[:, :, 0, :]
                 return None
 
-            S["psd"], S["gal"] = _noise("psd"), _noise("galfor")
+            S["xyz_model"] = sampled_xyz_model(g)
+            S["psd"] = None if S["xyz_model"] else _noise("psd")
+            S["gal"] = _noise("galfor")
             if S["psd"] is not None and S["gal"] is not None:
                 sub_nit = min(ns["_last_written"](S["psd"]), ns["_last_written"](S["gal"]))
                 if sub_nit < nit:
@@ -1609,10 +1613,15 @@ def build_glance(run_dir: str, *, mojito: Optional[str] = None) -> dict:
     moj, moj_src = resolve_mojito_path(run_dir=run_dir, explicit=mojito)
     from lisatools.globalfit.stock.erebor.noise import psd_truth_levels
 
-    soms_inj, sa_inj = psd_truth_levels(mojito_data_path=moj)
-    if not moj:
-        notes.append(f"no mojito tree ({_e(moj_src)}): the injected Soms_d / Sa_a are "
-                     "the round analytic values, not the brick fit.")
+    if S["xyz_model"]:
+        from ._add_info import parse_add_info
+        if parse_add_info(base_run_dir=run_dir):
+            notes.append("Comparison overlays require a link-noise model. This page shows the sampled XYZ run.")
+    else:
+        soms_inj, sa_inj = psd_truth_levels(mojito_data_path=moj)
+        if not moj:
+            notes.append(f"no mojito tree ({_e(moj_src)}): the injected Soms_d / Sa_a are "
+                         "the round analytic values, not the brick fit.")
     _lap("noise truth")
 
     src = {}
@@ -1626,7 +1635,9 @@ def build_glance(run_dir: str, *, mojito: Optional[str] = None) -> dict:
     thresh = float(os.environ.get("GF_MONITOR_MATCH_MM", "0.8"))
     ov = None
     ov_note = ""
-    if not show_match:
+    if S["xyz_model"]:
+        ov_note = "Computing a noise-weighted overlap requires the sampled XYZ covariance."
+    elif not show_match:
         ov_note = ("Overlap section SUPPRESSED (GF_MONITOR_MATCH_STATS=0). Nothing is "
                    "wrong with the run; unset the knob to include it.")
     elif S["tobs"] is None:
@@ -1670,7 +1681,7 @@ def build_glance(run_dir: str, *, mojito: Optional[str] = None) -> dict:
             nsh = min(3, S["psd"].shape[0])
             for j, (k, injv) in enumerate((("Soms_d", soms_inj), ("Sa_a", sa_inj))):
                 psd_bias[k] = float(np.median(S["psd"][-nsh:, :, j]) / injv - 1.0)
-        else:
+        elif not S["xyz_model"]:
             notes.append("no psd/galfor chains in the store: no noise panels.")
 
     if ov is not None and ov.get("mm") is not None:
@@ -1703,6 +1714,20 @@ def build_glance(run_dir: str, *, mojito: Optional[str] = None) -> dict:
     else:
         ov_html = f'<div class="missing">{ov_note}</div>'
 
+    if S["xyz_model"]:
+        noise_panels = (f"<p>Sampled XYZ covariance model <code>{_e(S['xyz_model'])}</code>. "
+                        "Use the stored PSD coordinates with this model to reconstruct the spectrum.</p>")
+    else:
+        noise_panels = f"""<div class="panel">{_img(imgs.get("psd_now"), "current sensitivity per walker")}
+<div class="caption">The fitted noise at the last stored row as the sky-averaged
+sensitivity: every cold walker's instrument + galactic foreground (amber) against the
+injected instrument (red dotted) and the injected instrument + the FittedHT foreground
+estimate (red dash-dot); right, each walker divided by that reference. The run multiplies
+the foreground by a tabulated time modulation these static curves do not carry.</div></div>
+<div class="panel">{_img(imgs.get("psd_params"), "instrument-noise posteriors")}
+<div class="caption">The two instrument-noise parameters, the only noise parameters with a
+truth to compare against.</div></div>"""
+
     html = f"""<section id="topline"><h2>Topline</h2>
 {_topline(S, stage, live, gpu, ov, psd_bias, run_dir)}
 </section>
@@ -1732,20 +1757,12 @@ The fixed-size branches are listed in the topline.</div></div>
 </section>
 
 <section id="noise-now"><h2>Noise: Current Measurement</h2>
-<div class="panel">{_img(imgs.get("psd_now"), "current sensitivity per walker")}
-<div class="caption">The fitted noise at the last stored row as the sky-averaged
-sensitivity: every cold walker's instrument + galactic foreground (amber) against the
-injected instrument (red dotted) and the injected instrument + the FittedHT foreground
-estimate (red dash-dot); right, each walker divided by that reference. The run multiplies
-the foreground by a tabulated time modulation these static curves do not carry.</div></div>
-<div class="panel">{_img(imgs.get("psd_params"), "instrument-noise posteriors")}
-<div class="caption">The two instrument-noise parameters, the only noise parameters with a
-truth to compare against.</div></div>
+{noise_panels}
 </section>
 """
     label = os.path.basename(run_dir)
     return dict(
-        html=html, notes=notes, phases=phases, elapsed=time.perf_counter() - t0,
+        html=html, xyz_model=S["xyz_model"], notes=notes, phases=phases, elapsed=time.perf_counter() - t0,
         chips=_chips(S["steps"], stage), label=label, nit=nit, store=store,
         tobs_txt=f"{S['tobs'] / 86400.0:.0f}-day" if S["tobs"] else "unknown-Tobs",
         nav=(("topline", "topline"), ("lnl", "likelihood"), ("leaves", "leaves"),
@@ -1762,6 +1779,11 @@ def render_short_page(run_dir: str, *, mojito: Optional[str] = None, now=None) -
     notes_html = "".join(f"<li>{n}</li>" for n in G["notes"]) or "<li>none</li>"
     built = now or datetime.now()
     full_page = G["label"] + "_monitor.html"
+    description = "" if G.get("xyz_model") else f"""This is the SHORT page, and the same block opens the full page,
+<code>{_e(full_page)}</code> beside the run folder
+(<code>python -m lisatools.globalfit.monitor RUN_DIR</code>), where the residual spectrum,
+recovered population, search gates, F-statistic, per-source posteriors, verification binaries
+and detectability table follow in collapsed groups. """
     nav = "".join(f'<a href="#{i}">{_e(t)}</a>' for i, t in G["nav"]) + '<a href="#notes">notes</a>'
     return f"""<!doctype html>
 <html lang="en">
@@ -1784,11 +1806,7 @@ def render_short_page(run_dir: str, *, mojito: Optional[str] = None, now=None) -
 {G["html"]}
 <section id="notes"><h2>Notes</h2>
 <ul>{notes_html}</ul>
-<p class="caption">This is the SHORT page, and the same block opens the full page,
-<code>{_e(full_page)}</code> beside the run folder
-(<code>python -m lisatools.globalfit.monitor RUN_DIR</code>), where the residual spectrum,
-recovered population, search gates, F-statistic, per-source posteriors, verification binaries
-and detectability table follow in collapsed groups. Built in {G["elapsed"]:.1f} s
+<p class="caption">{description}Built in {G["elapsed"]:.1f} s
 ({_e(phase_txt)}) from <code>{_e(os.path.basename(G["store"]))}</code>.</p>
 </section>
 </main>

@@ -302,12 +302,15 @@ def _read_last(run_dir: str, ns: dict, notes: list, noise_rows: int = 3) -> dict
     """
     import h5py
 
+    from ._identity import sampled_xyz_model
     from ._short import run_settings_t0
 
     store = _find_store(run_dir)
     S = dict(store=store)
     with h5py.File(store, "r") as f:
         g = f["global_fit"]
+        if sampled_xyz_model(g):
+            raise ValueError("The stock noise overlays require link-noise coordinates. This run samples an XYZ covariance.")
         ns.update(g=g, NIT=0, RUN_DIR=run_dir, _BACKUP_G=None, _TORN_ROWS=[],
                   h5py=h5py, os=os, np=np)
         try:

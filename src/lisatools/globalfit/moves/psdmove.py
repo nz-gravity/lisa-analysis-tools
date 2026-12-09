@@ -292,10 +292,10 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         coarse_runtime (CoarseWDMRuntime, optional): The all-source coarse sidecar
             (``COARSE_GPU_MODE``); ``None`` (default, and the 9mo / 12mo runs)
             leaves every route on the fine likelihood.
-        inner_move_kind: the in-model proposal, ``"eigen"`` (eryn
-            ``EigenAxisMove`` on per-rung information-matrix tables) or
-            ``"stretch"``; ``None`` resolves from the walker count (see
-            :meth:`_resolve_inner_kind`). Settings field ``inner_move_kind``,
+        inner_move_kind: the in-model proposal, ``"eigen"`` (per-rung
+            information-matrix tables), ``"coordinate"`` (fixed coordinate
+            axes and widths), or ``"stretch"``. ``None`` resolves from the local
+            walker count (see :meth:`_resolve_inner_kind`). Settings field ``inner_move_kind``,
             env ``{PSD,GALFOR,SGWB}_INNER_MOVE_KIND``.
         eigen_refresh_every: proposes between eigen table refreshes (Settings
             field, env ``{P}_EIGEN_REFRESH``). Default 10.
@@ -485,6 +485,7 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         self._inner_kind = None
         self._inner_kind_logged = False
         self._eigen_inner = None
+        self._coordinate_inner = None
         self._eigen_visits = 0
         self.ensemble_search = bool(ensemble_search)
         self.ensemble_repeats = max(2, int(ensemble_repeats or 10))
@@ -493,7 +494,6 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         self.ensemble_scale0 = float(ensemble_scale0)
         self.ensemble_scale_tries = max(1, int(ensemble_scale_tries or 1))
         self._ensemble_inner = None
-        self._eigen_inner_accepted_shape = None
         self._fixed_component_covariances_coarse = {}
         if dcga is not None:
             if acs is None:
@@ -3292,8 +3292,9 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
             self._ens_logged = True
         return state, acc
 
-    # ---- inner proposal: stretch or eigen-axis MH ----------------------------
-    def _resolve_inner_kind(self, nwalkers_block, nwalkers_run=None) -> str:
+    def _resolve_inner_kind(
+        self, nwalkers_block, nwalkers_run=None, *, sampled_coords=None
+    ) -> str:
         """Resolve the inner proposal kind for one propose.
 
         ``nwalkers_block`` is the per-rank BLOCK width this propose is
@@ -3301,8 +3302,10 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         off — a 1-walker block cannot stretch even on a many-walker run).
         ``nwalkers_run`` is the RUN's total walker count (defaults to
         ``nwalkers_block`` for single-process / non-fanout callers); it is
-        logged for context only. The ``inner_move_kind is None`` default
-        resolves off the BLOCK width (2026-09-17 ruling): ``"eigen"`` when
+        logged for context only. When sampling an XYZ covariance, stretch
+        needs more local walkers than sampled dimensions. Smaller ensembles
+        use fixed coordinate steps. Otherwise the default resolves off the
+        block width (2026-09-17 ruling): ``"eigen"`` when
         the block holds fewer than three walkers, else ``"stretch"``. The
         stretch's complement is the LOCAL block under the walker-block layout
         (cross-rank complement pooling is WP8, not built), so a 1-walker block
@@ -3310,21 +3313,40 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         point (the proposal degenerates to a line through it) -- both are what
         a 4-GPU, 4-walker campaign run produces (one walker per rank), and
         the one-walker replica mode (run nwalkers == 1) is the same case.
-        An explicit ``{P}_INNER_MOVE_KIND`` always wins (``stretch`` at a
-        1-walker block is still refused below). Logs the resolved kind ONCE
-        per move.
+        An explicit ``{P}_INNER_MOVE_KIND`` overrides the default, subject to
+        the local width and posterior-kernel requirements.
         """
         if nwalkers_run is None:
             nwalkers_run = nwalkers_block
         kind = self.inner_move_kind
-        if kind is None:
+        if kind is not None:
+            kind = str(kind).strip().lower()
+        if self._uses_xyz_covariance and sampled_coords is not None:
+            if (not self.max_logl_mode and self.temperature_control is not None
+                    and self.temperature_control.betas[0] != 1.0):
+                raise ValueError("Sampled XYZ posterior updates require beta=1 on the cold rung.")
+            ndim = sum(row.shape[-1] for row in sampled_coords.values())
+            if kind is None:
+                kind = "coordinate" if nwalkers_block <= ndim else "stretch"
+            if kind == "stretch" and nwalkers_block <= ndim:
+                raise ValueError(
+                    f"Stretch needs at least {ndim + 1} local walkers for {ndim} sampled "
+                    f"noise dimensions. This block has {nwalkers_block} of {nwalkers_run} "
+                    "walkers. Use the coordinate proposal or increase the block width."
+                )
+            if kind == "eigen" and not self.max_logl_mode:
+                raise ValueError(
+                    "Sampled XYZ posterior updates cannot use eigen tables refreshed "
+                    "from the current state. Use 'coordinate' or a sufficiently wide "
+                    "'stretch' ensemble."
+                )
+        elif kind is None:
             kind = "eigen" if int(nwalkers_block) < 3 else "stretch"
-        kind = str(kind).strip().lower()
-        if kind not in ("eigen", "stretch"):
+        if kind not in ("coordinate", "eigen", "stretch"):
             prefix = self.fanout_knob_prefix()
             raise ValueError(
                 f"PSDMove {prefix}_INNER_MOVE_KIND {self.inner_move_kind!r}: "
-                "use 'eigen' or 'stretch'"
+                "use 'coordinate', 'eigen' or 'stretch'"
             )
         if kind == "stretch" and int(nwalkers_block) == 1:
             prefix = self.fanout_knob_prefix()
@@ -3343,16 +3365,28 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         return kind
 
     def _eigen_inner_move(self):
-        """The cached eryn ``EigenAxisMove`` (axis mode), synced to this move's ladder and wrap."""
+        """The Eryn axis move whose tables are rebuilt from likelihood curvature."""
         if self._eigen_inner is None:
             from eryn.moves import EigenAxisMove
 
             self._eigen_inner = EigenAxisMove(mode="axis", periodic=self.periodic)
-        # follow the move's control (None during the delayed-acceptance stage 1)
-        # and periodic wrap on every call, not just at first construction.
-        self._eigen_inner.temperature_control = self.temperature_control
-        self._eigen_inner.periodic = self.periodic
         return self._eigen_inner
+
+    def _coordinate_inner_move(self, coords):
+        """Symmetric single-coordinate steps with widths independent of the chain."""
+        if self._coordinate_inner is None:
+            from eryn.moves import EigenAxisMove
+            from eryn.moves.eigenaxis import prior_box_scales
+            from .eigen_refresh import prior_box_bounds
+
+            tables = {}
+            for name, row in coords.items():
+                ndim = row.shape[-1]
+                # Unbounded spline coordinates use unit width in the sampling basis.
+                widths = prior_box_scales(*prior_box_bounds(self.priors[name], ndim))
+                tables[name] = (np.eye(ndim), 0.1 * widths)
+            self._coordinate_inner = EigenAxisMove(tables, mode="axis")
+        return self._coordinate_inner
 
     def _eigen_scope(self):
         """``{PREFIX}_EIGEN_SCOPE``: ``cold_per_walker`` (default) or ``per_temp``.
@@ -3559,8 +3593,14 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         the sole call site for both the stage-1 delayed-acceptance draw and
         the ordinary ``run_move`` step, so both routes get the same dispatch.
         """
-        if self._inner_kind == "eigen":
-            inner = self._eigen_inner_move()
+        if self._inner_kind in ("coordinate", "eigen"):
+            if self._inner_kind == "coordinate":
+                inner = self._coordinate_inner_move(state.branches_coords)
+            else:
+                inner = self._eigen_inner_move()
+            # The delayed-acceptance screen temporarily replaces this control.
+            inner.temperature_control = self.temperature_control
+            inner.periodic = self.periodic
             ntemps, nwalkers = next(iter(state.branches_coords.values())).shape[:2]
             # EigenAxisMove IS an MHMove: its propose() ends with
             # ``self.accepted += accepted``, so the inner move's OWN
@@ -3568,9 +3608,8 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
             # its first use -- eryn's ensemble normally does this once per
             # move before running it; here nothing else does, since the
             # inner move is never handed to an ensemble directly.
-            if getattr(self, "_eigen_inner_accepted_shape", None) != (ntemps, nwalkers):
+            if np.shape(getattr(inner, "accepted", None)) != (ntemps, nwalkers):
                 inner.accepted = np.zeros((ntemps, nwalkers))
-                self._eigen_inner_accepted_shape = (ntemps, nwalkers)
             out_state, out_acc = inner.propose(model, state)
             # Mirror RedBlueMove.propose (Eryn red_blue.py:326-327): advance
             # the OUTER move's own accepted/num_proposals too, not just the
@@ -3951,7 +3990,7 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
             self._inner_kind = "ensemble"
         else:
             self._inner_kind = self._resolve_inner_kind(
-                nwalkers_mod, nwalkers_run=nwalkers_run
+                nwalkers_mod, nwalkers_run=nwalkers_run, sampled_coords=tmp_branches_coords
             )
             if self._inner_kind == "eigen":
                 if self._eigen_visits % self.eigen_refresh_every == 0:

@@ -89,6 +89,56 @@ class InnerKindTest(unittest.TestCase):
             m._resolve_inner_kind(1)
         self.assertEqual(mock_logger.info.call_count, 1)
 
+    def test_sampled_xyz_proposal_uses_the_local_joint_dimension(self):
+        m, _ = _move()
+        m.sensitivity_backend = mock.Mock(xyz_covariance_fn=object())
+        coords = {"psd": np.zeros((1, 3, 1, 2)), "galfor": np.zeros((1, 3, 1, 1))}
+        self.assertEqual(m._resolve_inner_kind(3, 12, sampled_coords=coords), "coordinate")
+        self.assertEqual(m._resolve_inner_kind(1, 12, sampled_coords={"galfor": coords["galfor"]}),
+                         "coordinate")
+        wide = {k: np.zeros((1, 4, 1, v.shape[-1])) for k, v in coords.items()}
+        self.assertEqual(m._resolve_inner_kind(4, 12, sampled_coords=wide), "stretch")
+        m.inner_move_kind = "stretch"
+        with self.assertRaisesRegex(ValueError, "at least 4 local walkers"):
+            m._resolve_inner_kind(3, 12, sampled_coords=coords)
+        m.inner_move_kind = "eigen"
+        with self.assertRaisesRegex(ValueError, "Sampled XYZ posterior"):
+            m._resolve_inner_kind(3, 12, sampled_coords=coords)
+
+    def test_coordinate_step_uses_fixed_widths_with_one_walker(self):
+        m, _ = _move(kind="coordinate")
+        coords = {"psd": np.zeros((1, 1, 1, 2))}
+        inner = m._coordinate_inner_move(coords)
+        rng = np.random.RandomState(11)
+        step, factors = inner.get_proposal(coords, rng)
+        self.assertEqual(np.count_nonzero(step["psd"]), 1)
+        np.testing.assert_equal(factors, np.zeros((1, 1)))
+        # A translated walker with the same RNG must take the same step.
+        shifted = {"psd": coords["psd"] + 3.0}
+        again, _ = m._coordinate_inner_move(shifted).get_proposal(
+            shifted, np.random.RandomState(11)
+        )
+        np.testing.assert_allclose(again["psd"] - shifted["psd"], step["psd"])
+        np.testing.assert_allclose(inner._tables["psd"][1], [2.0, 2.0])
+
+    def test_sampled_xyz_requires_a_cold_posterior_rung(self):
+        from lisatools.globalfit.recipe import _noise_temperature_control
+        from lisatools.globalfit.stock.erebor.noise import default_noise_ladder
+
+        coords = {"psd": np.zeros((1, 1, 1, 2))}
+        m, _ = _move()
+        m.sensitivity_backend = mock.Mock(xyz_covariance_fn=object())
+        betas = default_noise_ladder(2, 1)
+        m.temperature_control = _noise_temperature_control(
+            2, 1, betas=betas, ntemps=1, Tmax=np.inf
+        )
+        np.testing.assert_array_equal(m.temperature_control.betas, [1.0])
+        self.assertEqual(m._resolve_inner_kind(1, sampled_coords=coords), "coordinate")
+        np.testing.assert_array_equal(default_noise_ladder(2, 2), [1.0, 0.0])
+        m.temperature_control.betas[:] = 0.0
+        with self.assertRaisesRegex(ValueError, "beta=1 on the cold rung"):
+            m._resolve_inner_kind(1, sampled_coords=coords)
+
 
 class EigenTablesTest(unittest.TestCase):
     def test_tables_recover_the_quadratic_axes_per_rung(self):

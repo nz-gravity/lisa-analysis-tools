@@ -479,6 +479,30 @@ class ShortPageDegradesTest(_Cwd, unittest.TestCase):
             self.assertEqual(fh.read(), "previous")
         self.assertFalse(os.path.exists(out + ".tmp"))
 
+    def test_sampled_xyz_store_uses_chain_health_in_full_and_short_monitors(self):
+        from lisatools.globalfit.monitor import build_monitor_in_process, build_truth, _add_info
+
+        run = _make_run(self.d, log=False, csv=False)
+        store = sh.find_store(run)
+        with h5py.File(store, "r+") as f:
+            identity = f["global_fit/noise_model_identity"].attrs
+            identity.update(sampled_xyz=True, instrument_component="custom-xyz-v2")
+        short = sh.render_short_page(run, now=NOW)
+        out = os.path.join(self.d, "monitor.html")
+        build_monitor_in_process(run, out)
+        with open(out, encoding="utf-8") as fp:
+            full = fp.read()
+        for page in (short, full):
+            self.assertIn('alt="cold log-likelihood"', page)
+            self.assertIn("custom-xyz-v2", page)
+            self.assertNotIn("Soms_d", page)
+            self.assertNotIn("Sa_a", page)
+            self.assertNotIn("instrument-noise posteriors", page)
+        with self.assertRaisesRegex(ValueError, "XYZ covariance"):
+            build_truth.fitted_noise(store, 0)
+        with self.assertRaisesRegex(ValueError, "XYZ covariance"):
+            _add_info._read_last(run, {}, [])
+
     def test_match_stats_knob_suppresses_the_overlap_section(self):
         run = _make_run(self.d, log=False, csv=False)
         with mock.patch.dict(os.environ, {"GF_MONITOR_MATCH_STATS": "0"}):

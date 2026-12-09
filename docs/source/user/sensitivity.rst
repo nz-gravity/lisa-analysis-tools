@@ -245,7 +245,6 @@ user-supplied XYZ data, set up its existing PSD move before building::
                               wishart_floor_fraction=1e-3)
     spline = StationaryLogPSplineXYZ(TimeSeries(xyz.T, t=times), config, fd)
     fit.remove_branch("galfor")  # the spline describes the total noise here
-    fit.general.nwalkers = 2 * len(spline.initial)  # full-dimensional stretch ensemble
     spline.install(fit, fd)
     fit.run()
 
@@ -254,13 +253,23 @@ library's empirical spline coefficients. Eryn stores the sampled ``psd`` rows.
 Pass a stored row to ``spline.spectral_density(row)`` to recover a one-sided
 ``(frequency, X/Y/Z, X/Y/Z)`` matrix in the original data units. Recreate the
 spline from the same XYZ series and config to interpret a saved chain.
+The stock monitor reports chain health for this model. Use the HDF chain
+for spline coordinates. The stock L3C stochastic export expects link-noise
+levels.
 
-For ensembles with fewer walkers than dimensions plus one, the adapter selects
-Erebor's eigen-axis proposal when the proposal kind is unset.
-The PSD move scores the current source-subtracted residual at its own
-temperature and publishes the accepted cold covariance. Eryn's native
-``NUTSMove`` supports a single branch with one leaf and requires an untempered
-likelihood gradient. This adapter uses the existing Erebor PSD proposals.
+Eryn proposes noise updates using the walkers on each rank. With enough local
+walkers to span the sampled parameters, the default is a stretch move. Smaller
+blocks use a symmetric Gaussian step along a randomly chosen coordinate with
+a fixed width. The PSD move scores the full complex likelihood and publishes
+the accepted cold covariance.
+
+Use the spline for noise-only fits. Before enabling joint source fitting,
+the source move must reproduce the complex Gaussian likelihood when an
+imaginary cross-spectrum changes sign, and a noise update must preserve the
+active source prior in the stored joint posterior. The current FD Galactic-binary
+scorer drops the imaginary cross terms, and the noise move writes only the
+noise-branch priors. Native Eryn NUTS would also need gradients of the
+walker's current likelihood and spline prior.
 
 .. autoclass:: lisatools.sensitivity.SensitivityBackendBase
     :members:

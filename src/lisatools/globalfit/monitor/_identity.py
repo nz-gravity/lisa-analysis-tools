@@ -31,6 +31,21 @@ import re
 
 __all__ = ["run_identity", "arm_tag"]
 
+
+def sampled_xyz_model(store_group) -> str | None:
+    """Identify sampled XYZ coordinates from the stored noise-model metadata."""
+    identity = store_group.get("noise_model_identity")
+    if identity is None:
+        return None
+    component = identity.attrs.get("instrument_component", "")
+    if isinstance(component, bytes):
+        component = component.decode()
+    if identity.attrs.get("sampled_xyz", False):
+        return component or "unspecified"
+    # Earlier spline stores predate the generic covariance marker.
+    return component if component.startswith("LogPSplinePSD-XYZ:") else None
+
+
 #: ``<N>mo_v<K>`` / ``<N>yr_v<K>`` anywhere in the name (``(?<![0-9])`` keeps
 #: ``gf_prod_23mo_v1`` from matching as ``3mo``).
 _VARIANT = re.compile(r"(?<![0-9])(\d+)(mo|yr)_v(\d+)")
