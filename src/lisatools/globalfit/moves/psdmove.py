@@ -441,6 +441,7 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         ensemble_spread_hi: float = 10.0,
         ensemble_scale0: float = 1e-3,
         ensemble_scale_tries: int = 4,
+        flexible_noise=None,
         **kwargs,
     ):
 
@@ -487,6 +488,7 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         self.ensemble_spread_hi = float(ensemble_spread_hi)
         self.ensemble_scale0 = float(ensemble_scale0)
         self.ensemble_scale_tries = max(1, int(ensemble_scale_tries or 1))
+        self.flexible_noise = flexible_noise
         self._ensemble_inner = None
         self._eigen_inner_accepted_shape = None
         self._fixed_component_covariances_coarse = {}
@@ -2396,6 +2398,8 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         n = int(walker_inds_keep.shape[0])
         if n == 0:
             return np.zeros(0, dtype=float)
+        if getattr(self, "flexible_noise", None) is not None:
+            return self._flexible_score_rows(walker_inds_keep, psd_coords)
         has_galfor = galfor_coords is not None
         has_sgwb = sgwb_coords is not None
 
@@ -2507,6 +2511,19 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
                 self.acs.reset_linear_psd_arr()
 
         return tmp_logl
+
+    def _flexible_score_rows(self, walker_inds_keep, psd_coords):
+        PSDmodel, likelihood = self.flexible_noise
+        host = lambda a: a.get() if hasattr(a, "get") else np.asarray(a)
+        psd_coords = np.asarray(psd_coords, dtype=float).reshape(len(walker_inds_keep), -1)
+        out = np.empty(len(walker_inds_keep), dtype=float)
+        for i, w in enumerate(np.asarray(walker_inds_keep).astype(int)):
+            data = self.acs[int(w)].data
+            frequency = host(data.settings.f_arr)
+            third = psd_coords[i] if PSDmodel is None else PSDmodel(psd_coords[i], frequency)
+            ll = float(likelihood(host(data.arr), frequency, third))
+            out[i] = ll if np.isfinite(ll) else -1e300
+        return out
 
     def compute_psd_rows(self, walker_inds_keep, psd_coords, galfor_coords, sgwb_coords):
         """The scoring seam: scatters the rows over the replicas in one-walker replica mode.
@@ -3379,6 +3396,8 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         to every branch this move samples; the env is read per branch
         (``PSD_EIGEN_INFO``, ``GALFOR_EIGEN_INFO``, ``SGWB_EIGEN_INFO``).
         """
+        if getattr(self, "flexible_noise", None) is not None:
+            return "ll"
         val = getattr(self, "eigen_info", None)
         if val is None:
             val = os.environ.get(f"{str(branch).upper()}_EIGEN_INFO", "ll")
@@ -3991,6 +4010,8 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
         a passive replica's :meth:`fanout_apply_replica_sync`, so a replica
         reproduces its block lead's publish through the very same code.
         """
+        if getattr(self, "flexible_noise", None) is not None:
+            return
         nwalkers = len(self.acs)
 
         def _publish_one(w):
@@ -4117,7 +4138,13 @@ class PSDMove(WalkerFanoutMixin, GlobalFitMove, StretchMove):
             self._replay_noise_publish(new_state)  # walker 0 on every replica, head included
         else:
             self._publish_noise_rows(new_state.branches_coords, _tm)
-        after_vals = self.acs.likelihood()
+        if getattr(self, "flexible_noise", None) is not None:
+            after_vals = self._flexible_score_rows(
+                np.arange(len(self.acs)),
+                np.asarray(new_state.branches_coords["psd"])[0, :, 0],
+            )
+        else:
+            after_vals = self.acs.likelihood()
 
         if self.debug:
             if self._debug_step % self.debug_every == 0:

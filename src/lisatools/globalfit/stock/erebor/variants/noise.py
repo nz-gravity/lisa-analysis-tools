@@ -321,6 +321,8 @@ class NoiseGeneralSettings(EreborGeneralSettings):
         default_factory=env_default("GALFOR_MODULATION_T0", None, str)
     )
 
+    flexible_noise: typing.Any = None
+
 
 class _NoiseFitBase(EreborFit):
     """Shared build behaviour for the noise fits (not registered directly).
@@ -495,6 +497,10 @@ class _NoiseFitBase(EreborFit):
 
     def _prepare_psd(self, psd: NoisePSDSettings, general_setup: GeneralSetup):
         """PSD prep around ``general.psd_injection``."""
+        if getattr(self.general, "flexible_noise", None) is not None:
+            if psd.initialize_kwargs is None:
+                psd.initialize_kwargs = {}
+            return psd
         return prepare_psd_branch(psd, self.general.psd_injection)
 
     def _prepare_galfor(self, galfor: GalForSettings, general_setup: GeneralSetup):
@@ -551,6 +557,19 @@ class NoiseOnlyGlobalFit(_NoiseFitBase):
     def default_branches(self) -> typing.Dict[str, Settings]:
         """``psd`` (2 parameters) and ``galfor`` blocks."""
         return {"psd": NoisePSDSettings(), "galfor": GalForSettings()}
+
+    def __call__(self, flexible: bool = False, PSDmodel=None, parameters=None,
+                 likelihood=None, **overrides):
+        new = super().__call__(**overrides)
+        if flexible:
+            for name in ("galfor", "sgwb"):
+                if name in new._branch_names:
+                    new.remove_branch(name)
+            new.general.flexible_noise = (PSDmodel, likelihood)
+            new.psd.ndim = len(parameters)
+            new.psd.priors = {"psd": ProbDistContainer(dict(parameters))}
+            new.psd.log_sampling = False
+        return new
 
     def _apply_knobs(self, knobs: dict):
         """Rebuild the default recipe when ``joint_noise_move`` arrives as a kwarg.

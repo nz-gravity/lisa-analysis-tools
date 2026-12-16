@@ -5937,6 +5937,7 @@ def build_noise_moves(
         ensemble_spread_hi=float(getattr(lead_info, "ensemble_spread_hi", 10.0) or 10.0),
         ensemble_scale0=float(getattr(lead_info, "ensemble_scale0", 1e-3) or 1e-3),
         ensemble_scale_tries=int(getattr(lead_info, "ensemble_scale_tries", 4) or 4),
+        flexible_noise=getattr(general_info, "flexible_noise", None),
     )
 
     tag = "+".join(sampled_branches)

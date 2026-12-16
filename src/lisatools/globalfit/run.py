@@ -2462,6 +2462,8 @@ class GlobalFit:
                     if self.curr.source_info["psd"].transform is not None
                     else psd_params
                 )
+                if getattr(general_info, "flexible_noise", None) is not None:
+                    psd_params = np.asarray(general_info.psd_injection, dtype=float)
                 # need to generalize for other stochastic functions
                 if "galfor" in state.branches_coords.keys():
                     galfor_params = state.branches_coords["galfor"][0, w, 0]
